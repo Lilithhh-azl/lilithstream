@@ -722,12 +722,12 @@
 
   <script>
     /**
-     * KONFIGURASI API
-     * Menggunakan Mail.tm API gratis (tanpa perlu server backend).
-     * Password standar dipakai agar email yang dibuat di sini juga bisa dibuka
-     * oleh pembeli saat mereka mem-paste alamat emailnya di perangkat mereka.
+     * MULTI-SERVER API (Auto-Fallback jika server utama sibuk/diblokir)
      */
-    const API_BASE = 'https://api.mail.tm';
+    const API_SERVERS = [
+      'https://api.mail.tm',
+      'https://api.mail.gw'
+    ];
     const SHARED_ACCOUNT_SECRET = 'LilithMailKu#2026';
 
     const emailInput = document.getElementById('emailInput');
@@ -747,6 +747,7 @@
     const serverBadge = document.getElementById('serverBadge');
     const serverBadgeText = document.getElementById('serverBadgeText');
 
+    let activeApiBase = localStorage.getItem('tmk_api_base') || API_SERVERS[0];
     let currentToken = '';
     let currentEmail = '';
     let hiddenMessageIds = new Set();
@@ -758,16 +759,16 @@
       toast.textContent = msg;
       toast.classList.add('show');
       clearTimeout(toast._timer);
-      toast._timer = setTimeout(() => toast.classList.remove('show'), 2600);
+      toast._timer = setTimeout(() => toast.classList.remove('show'), 3000);
     }
 
-    function setServerStatus(online) {
+    function setServerStatus(online, label = '') {
       if (online) {
         serverBadge.classList.remove('offline');
-        serverBadgeText.textContent = 'Live Server';
+        serverBadgeText.textContent = label || 'Live Server';
       } else {
         serverBadge.classList.add('offline');
-        serverBadgeText.textContent = 'Offline';
+        serverBadgeText.textContent = label || 'Offline';
       }
     }
 
@@ -780,20 +781,25 @@
       return out;
     }
 
-    // Simpan & ambil token lokal per alamat email
     function getSavedToken(email) {
       return localStorage.getItem('tmk_token_' + email.toLowerCase()) || '';
     }
 
-    function saveToken(email, token) {
-      localStorage.setItem('tmk_token_' + email.toLowerCase(), token);
-      localStorage.setItem('tmk_last_email', email.toLowerCase());
+    function saveToken(email, token, apiBase) {
+      const key = email.toLowerCase();
+      localStorage.setItem('tmk_token_' + key, token);
+      localStorage.setItem('tmk_base_' + key, apiBase);
+      localStorage.setItem('tmk_last_email', key);
+      localStorage.setItem('tmk_api_base', apiBase);
     }
 
-    // Autentikasi email yang di-paste / diketik user
+    // Autentikasi ke server yang sesuai dengan domain email
     async function ensureAuth(email) {
       const cleanEmail = email.trim().toLowerCase();
       if (!cleanEmail || !cleanEmail.includes('@')) return null;
+
+      const savedBase = localStorage.getItem('tmk_base_' + cleanEmail);
+      if (savedBase) activeApiBase = savedBase;
 
       if (cleanEmail === currentEmail && currentToken) {
         return currentToken;
@@ -806,83 +812,112 @@
         return cached;
       }
 
-      // Coba login menggunakan password standar sistem
-      const res = await fetch(`${API_BASE}/token`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          address: cleanEmail,
-          password: SHARED_ACCOUNT_SECRET
-        })
-      });
+      // Coba login ke daftar server yang tersedia
+      for (const base of API_SERVERS) {
+        try {
+          const res = await fetch(`${base}/token`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              address: cleanEmail,
+              password: SHARED_ACCOUNT_SECRET
+            })
+          });
 
-      if (!res.ok) {
-        throw new Error('Email tidak ditemukan atau bukan dari server ini');
+          if (res.ok) {
+            const data = await res.json();
+            activeApiBase = base;
+            currentEmail = cleanEmail;
+            currentToken = data.token;
+            saveToken(cleanEmail, data.token, base);
+            return data.token;
+          }
+        } catch (_) {}
       }
 
-      const data = await res.json();
-      currentEmail = cleanEmail;
-      currentToken = data.token;
-      saveToken(cleanEmail, data.token);
-      return data.token;
+      throw new Error('Email tidak ditemukan di server');
     }
 
-    // Buat akun email baru via Mail.tm API
+    // Buat akun email baru dengan auto-fallback antar server
     async function createNewEmail() {
       generateBtn.disabled = true;
-      statusText.textContent = 'Membuat email...';
+      statusText.textContent = 'Menghubungkan server...';
 
-      try {
-        const domainRes = await fetch(`${API_BASE}/domains`);
-        if (!domainRes.ok) throw new Error('Gagal mengambil domain');
-        const domainData = await domainRes.json();
-        const domains = domainData['hydra:member'] || [];
-        if (!domains.length) throw new Error('Domain tidak tersedia');
+      let lastError = 'Server tidak merespons (cek koneksi/DNS)';
 
-        const domain = domains[0].domain;
-        const address = `${randomString(9)}@${domain}`;
+      for (const base of API_SERVERS) {
+        try {
+          const domainRes = await fetch(`${base}/domains`);
+          if (domainRes.status === 429) {
+            lastError = 'Terlalu cepat (tunggu 10 detik)';
+            continue;
+          }
+          if (!domainRes.ok) {
+            lastError = `HTTP ${domainRes.status}`;
+            continue;
+          }
 
-        const accRes = await fetch(`${API_BASE}/accounts`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            address,
-            password: SHARED_ACCOUNT_SECRET
-          })
-        });
+          const domainData = await domainRes.json();
+          const domains = domainData['hydra:member'] || [];
+          if (!domains.length) continue;
 
-        if (!accRes.ok) throw new Error('Gagal mendaftarkan email');
+          const domain = domains[0].domain;
+          const address = `${randomString(9)}@${domain}`;
 
-        const tokenRes = await fetch(`${API_BASE}/token`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            address,
-            password: SHARED_ACCOUNT_SECRET
-          })
-        });
+          const accRes = await fetch(`${base}/accounts`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              address,
+              password: SHARED_ACCOUNT_SECRET
+            })
+          });
 
-        const tokenData = await tokenRes.json();
-        currentEmail = address;
-        currentToken = tokenData.token;
-        hiddenMessageIds.clear();
+          if (accRes.status === 429) {
+            lastError = 'Limit pembuatan email, tunggu sebentar';
+            continue;
+          }
+          if (!accRes.ok) {
+            lastError = `Gagal daftar (${accRes.status})`;
+            continue;
+          }
 
-        saveToken(address, currentToken);
-        emailInput.value = address;
-        setServerStatus(true);
-        showToast('Email baru berhasil dibuat!');
-        await fetchInbox(true);
-      } catch (err) {
-        console.error(err);
-        setServerStatus(false);
-        statusText.textContent = 'Gagal terhubung';
-        showToast('Gagal membuat email. Coba lagi.');
-      } finally {
-        generateBtn.disabled = false;
+          const tokenRes = await fetch(`${base}/token`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              address,
+              password: SHARED_ACCOUNT_SECRET
+            })
+          });
+
+          if (!tokenRes.ok) continue;
+
+          const tokenData = await tokenRes.json();
+          activeApiBase = base;
+          currentEmail = address;
+          currentToken = tokenData.token;
+          hiddenMessageIds.clear();
+
+          saveToken(address, currentToken, base);
+          emailInput.value = address;
+          setServerStatus(true, 'Live Server');
+          showToast('Email baru berhasil dibuat!');
+          generateBtn.disabled = false;
+          await fetchInbox(true);
+          return;
+        } catch (err) {
+          console.warn(`Server ${base} gagal:`, err);
+        }
       }
+
+      // Jika semua server gagal
+      setServerStatus(false, 'Offline');
+      statusText.textContent = lastError;
+      showToast(`Gagal: ${lastError}`);
+      generateBtn.disabled = false;
     }
 
-    // Ambil daftar pesan masuk
     async function fetchInbox(manual = false) {
       const email = emailInput.value.trim().toLowerCase();
       if (!email) {
@@ -899,23 +934,23 @@
         const token = await ensureAuth(email);
         if (!token) return;
 
-        const res = await fetch(`${API_BASE}/messages`, {
+        const res = await fetch(`${activeApiBase}/messages`, {
           headers: { Authorization: `Bearer ${token}` }
         });
 
         if (res.status === 401) {
           localStorage.removeItem('tmk_token_' + email);
           currentToken = '';
-          throw new Error('Sesi berakhir');
+          throw new Error('Sesi berakhir, klik Refresh');
         }
 
-        if (!res.ok) throw new Error('Gagal memuat inbox');
+        if (!res.ok) throw new Error(`Error server (${res.status})`);
 
         const data = await res.json();
         const allMessages = data['hydra:member'] || [];
         const visibleMessages = allMessages.filter(m => !hiddenMessageIds.has(m.id));
 
-        setServerStatus(true);
+        setServerStatus(true, 'Live Server');
         renderMessages(visibleMessages);
 
         const now = new Date().toLocaleTimeString('id-ID', {
@@ -935,7 +970,6 @@
 
     function renderMessages(messages) {
       inboxCount.textContent = `(${messages.length})`;
-
       if (readerView.style.display === 'flex') return;
 
       if (!messages.length) {
@@ -976,21 +1010,19 @@
       });
     }
 
-    // Buka detail pesan & deteksi Magic Link Alight Motion
     async function openMessage(messageId) {
       if (!currentToken) return;
       statusText.textContent = 'Membuka pesan...';
 
       try {
-        const res = await fetch(`${API_BASE}/messages/${messageId}`, {
+        const res = await fetch(`${activeApiBase}/messages/${messageId}`, {
           headers: { Authorization: `Bearer ${currentToken}` }
         });
         if (!res.ok) throw new Error('Gagal membuka email');
 
         const msg = await res.json();
 
-        // Tandai sudah dibaca
-        fetch(`${API_BASE}/messages/${messageId}`, {
+        fetch(`${activeApiBase}/messages/${messageId}`, {
           method: 'PATCH',
           headers: {
             Authorization: `Bearer ${currentToken}`,
@@ -1009,7 +1041,6 @@
           ? msg.html.join('')
           : `<pre style="font-family:sans-serif;white-space:pre-wrap;padding:16px;">${escapeHtml(msg.text || '')}</pre>`;
 
-        // Deteksi otomatis link verifikasi/login Alight Motion
         const magicLinkBox = document.getElementById('magicLinkBox');
         const magicLinkAnchor = document.getElementById('magicLinkAnchor');
         const urlMatches = htmlContent.match(/https?:\/\/[^\s"'<>]+/g) || [];
@@ -1044,7 +1075,6 @@
         .replace(/"/g, '&quot;');
     }
 
-    // Event Listeners
     pasteBtn.addEventListener('click', async () => {
       try {
         const text = await navigator.clipboard.readText();
@@ -1086,8 +1116,7 @@
         showToast('Kotak masuk sudah kosong.');
         return;
       }
-      // Sembunyikan pesan saat ini dari tampilan
-      fetch(`${API_BASE}/messages`, {
+      fetch(`${activeApiBase}/messages`, {
         headers: { Authorization: `Bearer ${currentToken}` }
       })
         .then(r => r.json())
@@ -1127,7 +1156,6 @@
 
     autoRefreshCheck.addEventListener('change', setupAutoRefresh);
 
-    // Inisialisasi saat halaman dibuka
     (function init() {
       const params = new URLSearchParams(window.location.search);
       const queryEmail = params.get('email');
